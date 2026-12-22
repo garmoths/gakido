@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json as json_lib
 import ssl
+import time
 import urllib.parse
 from collections.abc import Iterable
+from typing import Any, TypeVar
 
 import h2.config
 import h2.connection
 import h2.events
 
-from gakido.client import _resolve_tls_backend
+from gakido import native_tls
+from gakido.client import _resolve_tls_backend, _warn_ignored_fingerprint
 from gakido.compression import decode_body, get_accept_encoding
-from gakido.errors import ProtocolError
+from gakido.errors import ConnectionError, ProtocolError
 from gakido.headers import canonicalize_headers
 from gakido.multipart import build_multipart
 from gakido.impersonation import (
@@ -21,8 +23,15 @@ from gakido.impersonation import (
     apply_ja3_overrides,
     apply_tls_configuration_options,
 )
-from gakido.models import Response
-from gakido.streaming import AsyncStreamingResponse
+from gakido.models import Response, ResponseStatus, has_no_body
+from gakido.options import Hooks, Params, Request, RequestDefaults
+from gakido.proxy import (
+    add_proxy_authorization,
+    check_connect_response,
+    connect_request,
+)
+from gakido.streaming import AsyncNativeStreamingResponse, AsyncStreamingResponse
+from gakido.tls_context import Cert, Verify, create_context
 from gakido.utils import parse_url
 from gakido.backoff import aretry_with_backoff
 from gakido.http3 import is_http3_available, HTTP3Protocol
@@ -31,6 +40,8 @@ from gakido.cache import CacheController, FileCache
 
 # Re-export for tests
 __all__ = ["AsyncClient", "is_http3_available"]
+
+_R = TypeVar("_R", bound=ResponseStatus)
 
 
 class AsyncClient:
@@ -42,7 +53,8 @@ class AsyncClient:
     Args:
         impersonate: Browser profile to impersonate (default: "chrome_120")
         timeout: Request timeout in seconds
-        verify: Whether to verify SSL certificates
+        verify: Whether to verify SSL certificates, or the path of a CA bundle to
+            verify them with
         proxy_pool: List of proxy URLs for rotation
         ja3: Custom JA3 fingerprint overrides
         tls_configuration_options: Custom TLS options
@@ -63,13 +75,27 @@ class AsyncClient:
         cache: Enable HTTP response caching (bool or CacheBackend instance)
         cache_dir: Directory for file-based cache (default: ~/.cache/gakido)
         cache_ttl: Default cache TTL in seconds (default: 3600)
+        base_url: Prefix for request URLs that are not absolute
+        headers: Headers to send with every request
+        params: Query parameters to add to every request
+        cookies: Cookies to send with every request
+        auth: (username, password) for Basic authentication on every request
+        auth_bearer: Token for Bearer authentication on every request
+        cert: Client certificate: a PEM file with certificate and key, or a
+            (certificate, key) pair of paths
+        hooks: Callables to run on every request, as {"request": ..., "response": ...}.
+            Each value is a callable or a list of them. Request hooks get a
+            Request they may change; response hooks get the response. A returned
+            value replaces the argument
+        trust_env: Use proxies from HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY
+            when no proxy is configured (default: False)
     """
 
     def __init__(
         self,
         impersonate: str = "chrome_120",
         timeout: float = 10.0,
-        verify: bool = True,
+        verify: Verify = True,
         proxy_pool: Iterable[str] | None = None,
         ja3: dict | None = None,
         tls_configuration_options: dict | None = None,
@@ -89,6 +115,15 @@ class AsyncClient:
         cache: bool | object = False,
         cache_dir: str | None = None,
         cache_ttl: int = 3600,
+        base_url: str | None = None,
+        headers: dict[str, str] | None = None,
+        params: Params | None = None,
+        cookies: dict[str, str] | None = None,
+        auth: tuple[str, str] | None = None,
+        auth_bearer: str | None = None,
+        cert: Cert | None = None,
+        hooks: Hooks | None = None,
+        trust_env: bool = False,
     ) -> None:
         profile = get_profile(impersonate)
         if force_http1 and not http3:
@@ -101,6 +136,19 @@ class AsyncClient:
         self.force_http1 = force_http1
         self.tls_backend = tls_backend
         self._native_tls = _resolve_tls_backend(tls_backend)
+        self._native_session = native_tls.NativeSession()
+        _warn_ignored_fingerprint(self.profile, self._native_tls)
+        self.cert = cert
+        self._defaults = RequestDefaults(
+            base_url=base_url,
+            headers=headers,
+            params=params,
+            cookies=cookies,
+            auth=auth,
+            auth_bearer=auth_bearer,
+            hooks=hooks,
+            trust_env=trust_env,
+        )
         self.proxy_pool = list(proxy_pool) if proxy_pool else []
         self.auto_decompress = auto_decompress
         # Retry configuration
@@ -155,6 +203,7 @@ class AsyncClient:
         files: dict[str, bytes | tuple[str, bytes, str | None]] | None = None,
         proxy: str | None = None,
         force_http3: bool | None = None,
+        timeout: float | None = None,
     ) -> Response:
         """
         Send an HTTP request.
@@ -167,10 +216,12 @@ class AsyncClient:
             files: Optional files for multipart upload
             proxy: Optional proxy URL (overrides proxy_pool)
             force_http3: Force HTTP/3 for this request (None uses client default)
+            timeout: Timeout in seconds (None uses client default)
 
         Returns:
             Response object
         """
+        timeout = timeout or self.timeout
         parsed, host, port, path = parse_url(url)
         body: bytes | None = None
         final_headers: dict[str, str] = {"Host": host}
@@ -219,6 +270,7 @@ class AsyncClient:
             and parsed.scheme == "https"
             and not proxy
             and not self.proxy_pool
+            and not self.cert  # the HTTP/3 path has no client certificates
             and host not in self._h3_failed_hosts
         )
 
@@ -234,117 +286,21 @@ class AsyncClient:
                 # Mark this host as failed for HTTP/3 and fall back
                 self._h3_failed_hosts.add(host)
 
-        # Unified proxy handling (HTTP and SOCKS5)
-        target_path = path
-        proxy_url: str | None = None
-        if proxy or self.proxy_pool:
-            proxy_url = proxy or self.proxy_pool[0]
-            p = urllib.parse.urlparse(proxy_url)
-            if p.scheme.lower() == "http":
-                connect_host = p.hostname
-                connect_port = p.port or 80
-                target_path = url  # absolute form for HTTP proxy
-            elif p.scheme.lower() in ("socks5", "socks5h"):
-                connect_host = p.hostname
-                connect_port = p.port or 1080
-            else:
-                raise ValueError(f"Unsupported proxy scheme: {p.scheme}")
-        else:
-            connect_host = host
-            connect_port = port
+        target_path, proxy_url = self._route(
+            parsed.scheme, path, url, proxy, merged_headers
+        )
 
         # Native TLS backend (Go + uTLS): run the synchronous request in a
         # thread executor so the event loop is not blocked. It owns its own
         # TLS/HTTP2/proxy, so route HTTPS to it and skip the asyncio path.
         if self._native_tls is not None and parsed.scheme == "https":
-            return await self._native_request(method, url, merged_headers, body, proxy_url)
-
-        # For SOCKS5, we must connect without TLS first, perform handshake, then upgrade if needed
-        if proxy_url and proxy_url.lower().startswith(("socks5://", "socks5h://")):
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(connect_host, connect_port),
-                timeout=self.timeout,
-            )
-            from .asyncio_socks5 import socks5_handshake_async
-
-            await socks5_handshake_async(writer, reader, proxy_url, host, port)
-            # Now perform TLS wrap if needed
-            if parsed.scheme == "https":
-                ssl_ctx = ssl.create_default_context()
-                if not self.verify:
-                    ssl_ctx.check_hostname = False
-                    ssl_ctx.verify_mode = ssl.CERT_NONE
-                tls = self.profile.get("tls", {})
-                ciphers = tls.get("ciphers")
-                if ciphers:
-                    try:
-                        ssl_ctx.set_ciphers(ciphers)
-                    except ssl.SSLError:
-                        try:
-                            ssl_ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-                        except ssl.SSLError:
-                            pass
-                alpn = tls.get("alpn") or self.profile.get("http2", {}).get("alpn")
-                if alpn:
-                    try:
-                        ssl_ctx.set_alpn_protocols(alpn)
-                    except NotImplementedError:
-                        pass
-                # Upgrade to TLS
-                transport = await asyncio.wait_for(
-                    writer.start_tls(ssl_ctx, server_hostname=host),
-                    timeout=self.timeout,
-                )
-                # After start_tls, reader/writer are already updated; we can get negotiated protocol
-                assert transport is not None  # for type checkers
-                ssl_obj = transport.get_extra_info("ssl_object")
-                negotiated_protocol = (
-                    ssl_obj.selected_alpn_protocol() if ssl_obj else None
-                )
-            else:
-                negotiated_protocol = None
-        else:
-            # HTTP proxy or no proxy: use existing path with optional TLS from the start
-            ssl_ctx: ssl.SSLContext | None = None
-            if parsed.scheme == "https":
-                ssl_ctx = ssl.create_default_context()
-                if not self.verify:
-                    ssl_ctx.check_hostname = False
-                    ssl_ctx.verify_mode = ssl.CERT_NONE
-                tls = self.profile.get("tls", {})
-                ciphers = tls.get("ciphers")
-                if ciphers:
-                    try:
-                        ssl_ctx.set_ciphers(ciphers)
-                    except ssl.SSLError:
-                        try:
-                            ssl_ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-                        except ssl.SSLError:
-                            pass
-                alpn = tls.get("alpn") or self.profile.get("http2", {}).get("alpn")
-                if alpn:
-                    try:
-                        ssl_ctx.set_alpn_protocols(alpn)
-                    except NotImplementedError:
-                        pass
-
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(
-                    connect_host,
-                    connect_port,
-                    ssl=ssl_ctx,
-                    server_hostname=host if ssl_ctx else None,
-                ),
-                timeout=self.timeout,
+            return await self._native_request(
+                method, url, merged_headers, body, proxy_url, timeout
             )
 
-            negotiated_protocol = None
-            if ssl_ctx and hasattr(
-                writer.get_extra_info("ssl_object"), "selected_alpn_protocol"
-            ):
-                ssl_obj = writer.get_extra_info("ssl_object")
-                if ssl_obj:
-                    negotiated_protocol = ssl_obj.selected_alpn_protocol()
+        reader, writer, negotiated_protocol = await self._open_connection(
+            parsed.scheme, host, port, proxy_url, timeout
+        )
 
         if negotiated_protocol == "h2":
             return await self._request_h2(
@@ -387,7 +343,9 @@ class AsyncClient:
 
         header_map = {k.lower(): v for k, v in headers_list}
         body_bytes: bytes
-        if header_map.get("transfer-encoding", "").lower().endswith("chunked"):
+        if has_no_body(method, status_code):
+            body_bytes = b""
+        elif header_map.get("transfer-encoding", "").lower().endswith("chunked"):
             body_chunks: list[bytes] = []
             while True:
                 line = await reader.readline()
@@ -418,6 +376,149 @@ class AsyncClient:
 
         return Response(status_code, reason, version, headers_list, body_bytes)
 
+    def _route(
+        self,
+        scheme: str,
+        path: str,
+        url: str,
+        proxy: str | None,
+        headers: list[tuple[str, str]],
+    ) -> tuple[str, str | None]:
+        """
+        Resolve the proxy for a request.
+
+        Returns the request target for the pure-Python path and the proxy URL.
+        Adds proxy credentials to ``headers`` for plain HTTP; for HTTPS they only
+        go into the CONNECT request.
+        """
+        if not proxy and not self.proxy_pool:
+            return path, None
+        proxy_url = proxy or self.proxy_pool[0]
+        proxy_scheme = urllib.parse.urlparse(proxy_url).scheme.lower()
+        if proxy_scheme in ("socks5", "socks5h"):
+            return path, proxy_url
+        if proxy_scheme != "http":
+            raise ValueError(f"Unsupported proxy scheme: {proxy_scheme}")
+        if scheme == "https":
+            return path, proxy_url
+        add_proxy_authorization(headers, proxy_url)
+        return url, proxy_url  # absolute form
+
+    async def _open_connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        proxy_url: str | None,
+        timeout: float,
+        alpn: bool = True,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str | None]:
+        """
+        Connect to the target, through the proxy if there is one.
+
+        Returns the streams and the protocol negotiated with ALPN, if any.
+        """
+        ssl_ctx = self._ssl_context(alpn) if scheme == "https" else None
+        proxy = urllib.parse.urlparse(proxy_url) if proxy_url else None
+        socks = proxy is not None and proxy.scheme.lower() in ("socks5", "socks5h")
+
+        if proxy is not None and (socks or ssl_ctx):
+            # Open a tunnel first, then start TLS inside it.
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    proxy.hostname, proxy.port or (1080 if socks else 80)
+                ),
+                timeout=timeout,
+            )
+            try:
+                assert proxy_url is not None
+                if socks:
+                    from .asyncio_socks5 import socks5_handshake_async
+
+                    await socks5_handshake_async(writer, reader, proxy_url, host, port)
+                else:
+                    writer.write(connect_request(proxy_url, host, port))
+                    await writer.drain()
+                    try:
+                        head = await asyncio.wait_for(
+                            reader.readuntil(b"\r\n\r\n"), timeout=timeout
+                        )
+                    except asyncio.IncompleteReadError as exc:
+                        raise ConnectionError(
+                            "Proxy closed the connection during CONNECT"
+                        ) from exc
+                    check_connect_response(head)
+                if ssl_ctx:
+                    await asyncio.wait_for(
+                        writer.start_tls(ssl_ctx, server_hostname=host),
+                        timeout=timeout,
+                    )
+            except BaseException:
+                writer.close()
+                raise
+        else:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    proxy.hostname if proxy else host,
+                    (proxy.port or 80) if proxy else port,
+                    ssl=ssl_ctx,
+                    server_hostname=host if ssl_ctx else None,
+                ),
+                timeout=timeout,
+            )
+
+        protocol: str | None = None
+        if ssl_ctx:
+            ssl_obj = writer.get_extra_info("ssl_object")
+            if hasattr(ssl_obj, "selected_alpn_protocol"):
+                protocol = ssl_obj.selected_alpn_protocol()
+        return reader, writer, protocol
+
+    def _ssl_context(self, alpn: bool) -> ssl.SSLContext:
+        """Build the TLS context for the pure-Python path from the profile."""
+        ssl_ctx = create_context(self.verify, self.cert)
+        tls = self.profile.get("tls", {})
+        ciphers = tls.get("ciphers")
+        if ciphers:
+            try:
+                ssl_ctx.set_ciphers(ciphers)
+            except ssl.SSLError:
+                try:
+                    ssl_ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+                except ssl.SSLError:
+                    pass
+        protocols = tls.get("alpn") or self.profile.get("http2", {}).get("alpn")
+        if alpn and protocols:
+            try:
+                ssl_ctx.set_alpn_protocols(protocols)
+            except NotImplementedError:
+                pass
+        return ssl_ctx
+
+    def _native_spec(
+        self,
+        method: str,
+        url: str,
+        merged_headers: list[tuple[str, str]],
+        body: bytes | None,
+        proxy_url: str | None,
+        timeout: float | None,
+    ) -> dict:
+        return native_tls.build_spec(
+            self.profile,
+            method,
+            url,
+            merged_headers,
+            body,
+            proxy=proxy_url,
+            timeout=timeout or self.timeout,
+            verify=self.verify,
+            cert=self.cert,
+            force_http1=self.force_http1,
+            auto_decompress=self.auto_decompress,
+            session_id=self._native_session.id,
+        )
+
     async def _native_request(
         self,
         method: str,
@@ -425,22 +526,10 @@ class AsyncClient:
         merged_headers: list[tuple[str, str]],
         body: bytes | None,
         proxy_url: str | None,
+        timeout: float | None = None,
     ) -> Response:
         """Run the native TLS backend off-loop via a thread executor."""
-        spec = {
-            "method": method.upper(),
-            "url": url,
-            "headers": [[name, value] for name, value in merged_headers],
-            "header_order": [name for name, _ in merged_headers],
-            "body_b64": base64.b64encode(body).decode("ascii") if body else "",
-            "profile": self.profile.get("tls_client_profile", "chrome_120"),
-            "proxy": proxy_url or "",
-            "timeout_seconds": int(self.timeout) if self.timeout else 30,
-            "insecure_skip_verify": not self.verify,
-            "force_http1": self.force_http1,
-            "follow_redirects": False,
-            "permute_extensions": self.profile.get("tls_permute_extensions", False),
-        }
+        spec = self._native_spec(method, url, merged_headers, body, proxy_url, timeout)
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, self._native_tls.request, spec)
 
@@ -499,6 +588,20 @@ class AsyncClient:
 
         return response
 
+    async def _prepare(self, *args: Any) -> Request:
+        """Combine a request with the client's defaults and run request hooks."""
+        request = await self._defaults.arun_hooks(
+            "request", self._defaults.build(*args)
+        )
+        self._defaults.resolve_proxy(request, self.proxy_pool)
+        return request
+
+    async def _finish(self, response: _R, url: str, started: float) -> _R:
+        """Record where a response came from and run response hooks."""
+        response.url = url
+        response.elapsed = time.perf_counter() - started
+        return await self._defaults.arun_hooks("response", response)
+
     async def request(
         self,
         method: str,
@@ -509,6 +612,11 @@ class AsyncClient:
         files: dict[str, bytes | tuple[str, bytes, str | None]] | None = None,
         proxy: str | None = None,
         force_http3: bool | None = None,
+        params: Params | None = None,
+        cookies: dict[str, str] | None = None,
+        auth: tuple[str, str] | None = None,
+        auth_bearer: str | None = None,
+        timeout: float | None = None,
     ) -> Response:
         """
         Make an async HTTP request with optional retry logic and caching.
@@ -522,10 +630,24 @@ class AsyncClient:
             files: Multipart files
             proxy: Override proxy URL
             force_http3: Force HTTP/3 if available
+            params: Query parameters to add to the URL
+            cookies: Cookies to send, in addition to a Cookie header
+            auth: (username, password) for Basic authentication
+            auth_bearer: Token for Bearer authentication
+            timeout: Timeout in seconds, instead of the client's
 
         Returns:
             Response object
         """
+        request = await self._prepare(
+            method, url, headers, data, json, files, proxy,
+            params, cookies, auth, auth_bearer,
+        )  # fmt: skip
+        method, url, headers = request.method, request.url, request.headers
+        data, json, files = request.data, request.json, request.files
+        proxy = request.proxy
+        started = time.perf_counter()
+
         # Check cache for GET/HEAD requests (only if no request body)
         if (
             self._cache
@@ -536,7 +658,7 @@ class AsyncClient:
         ):
             cached_response = self._cache.get_cached_response(method, url, headers)
             if cached_response is not None:
-                return cached_response
+                return await self._finish(cached_response, url, started)
 
         # Apply rate limiting
         if self._rate_limiter is not None:
@@ -545,10 +667,17 @@ class AsyncClient:
             parsed, host, _, _ = parse_url(url)
             await self._per_host_limiter.acquire(host)
 
+        send = self._make_request
+        if timeout and not (self._native_tls and url.lower().startswith("https:")):
+            # The pure-Python path only bounds connecting; an explicit timeout
+            # covers the whole request. The native backend applies it itself.
+            async def send(*args: Any) -> Response:
+                return await asyncio.wait_for(self._make_request(*args), timeout)
+
         if self.max_retries <= 0:
             # No retries, call directly
-            response = await self._make_request(
-                method, url, headers, data, json, files, proxy, force_http3
+            response = await send(
+                method, url, headers, data, json, files, proxy, force_http3, timeout
             )
         else:
             # Apply retry decorator
@@ -558,15 +687,15 @@ class AsyncClient:
                 max_delay=self.retry_max_delay,
                 jitter=self.retry_jitter,
             )
-            response = await retry_decorator(self._make_request)(
-                method, url, headers, data, json, files, proxy, force_http3
+            response = await retry_decorator(send)(
+                method, url, headers, data, json, files, proxy, force_http3, timeout
             )
 
         # Store in cache if enabled
         if self._cache:
             self._cache.cache_response(method, url, headers, response, self._cache_ttl)
 
-        return response
+        return await self._finish(response, url, started)
 
     async def _request_h2(
         self,
@@ -662,9 +791,15 @@ class AsyncClient:
         raise ProtocolError("Connection closed before stream ended")
 
     async def get(
-        self, url: str, headers: dict[str, str] | None = None, proxy: str | None = None
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        proxy: str | None = None,
+        **kwargs: Any,
     ) -> Response:
-        return await self.request("GET", url, headers=headers, data=None, proxy=proxy)
+        return await self.request(
+            "GET", url, headers=headers, data=None, proxy=proxy, **kwargs
+        )
 
     async def post(
         self,
@@ -674,10 +809,31 @@ class AsyncClient:
         json: object | None = None,
         files: dict[str, bytes | tuple[str, bytes, str | None]] | None = None,
         proxy: str | None = None,
+        **kwargs: Any,
     ) -> Response:
         return await self.request(
-            "POST", url, headers=headers, data=data, json=json, files=files, proxy=proxy
+            "POST", url, headers=headers, data=data, json=json, files=files, proxy=proxy, **kwargs
         )
+
+    async def put(self, url: str, **kwargs: Any) -> Response:
+        """Send a PUT request. Takes the arguments of :meth:`request`."""
+        return await self.request("PUT", url, **kwargs)
+
+    async def patch(self, url: str, **kwargs: Any) -> Response:
+        """Send a PATCH request. Takes the arguments of :meth:`request`."""
+        return await self.request("PATCH", url, **kwargs)
+
+    async def delete(self, url: str, **kwargs: Any) -> Response:
+        """Send a DELETE request. Takes the arguments of :meth:`request`."""
+        return await self.request("DELETE", url, **kwargs)
+
+    async def head(self, url: str, **kwargs: Any) -> Response:
+        """Send a HEAD request. Takes the arguments of :meth:`request`."""
+        return await self.request("HEAD", url, **kwargs)
+
+    async def options(self, url: str, **kwargs: Any) -> Response:
+        """Send a OPTIONS request. Takes the arguments of :meth:`request`."""
+        return await self.request("OPTIONS", url, **kwargs)
 
     async def stream(
         self,
@@ -687,6 +843,11 @@ class AsyncClient:
         data: bytes | str | dict[str, str] | None = None,
         proxy: str | None = None,
         chunk_size: int = 8192,
+        params: Params | None = None,
+        cookies: dict[str, str] | None = None,
+        auth: tuple[str, str] | None = None,
+        auth_bearer: str | None = None,
+        timeout: float | None = None,
     ) -> AsyncStreamingResponse:
         """
         Make an async streaming HTTP request without loading entire body into memory.
@@ -698,6 +859,13 @@ class AsyncClient:
             data: Request body
             proxy: Override proxy URL
             chunk_size: Size of chunks to yield (default: 8192)
+            params: Query parameters to add to the URL
+            cookies: Cookies to send, in addition to a Cookie header
+            auth: (username, password) for Basic authentication
+            auth_bearer: Token for Bearer authentication
+            timeout: Timeout in seconds, instead of the client's. The native backend
+                applies it to the headers and to each read, the pure-Python path
+                to connecting
 
         Returns:
             AsyncStreamingResponse object - must be closed after use
@@ -707,6 +875,21 @@ class AsyncClient:
                 async for chunk in response.aiter_bytes():
                     process(chunk)
         """
+        request = await self._prepare(
+            method, url, headers, data, None, None, proxy,
+            params, cookies, auth, auth_bearer,
+        )  # fmt: skip
+        started = time.perf_counter()
+        response = await self._open_stream(
+            request, chunk_size, timeout or self.timeout
+        )
+        return await self._finish(response, request.url, started)
+
+    async def _open_stream(
+        self, request: Request, chunk_size: int, timeout: float
+    ) -> AsyncStreamingResponse:
+        method, url, headers = request.method, request.url, request.headers
+        data, proxy = request.data, request.proxy
         parsed, host, port, path = parse_url(url)
         body: bytes | None = None
         final_headers: dict[str, str] = {"Host": host}
@@ -737,80 +920,27 @@ class AsyncClient:
             order=order,
         )
 
-        # Proxy handling
-        target_path = path
-        proxy_url: str | None = None
-        if proxy or self.proxy_pool:
-            proxy_url = proxy or self.proxy_pool[0]
-            p = urllib.parse.urlparse(proxy_url)
-            if p.scheme.lower() == "http":
-                connect_host = p.hostname
-                connect_port = p.port or 80
-                target_path = url
-            elif p.scheme.lower() in ("socks5", "socks5h"):
-                connect_host = p.hostname
-                connect_port = p.port or 1080
-            else:
-                raise ValueError(f"Unsupported proxy scheme: {p.scheme}")
-        else:
-            connect_host = host
-            connect_port = port
+        target_path, proxy_url = self._route(
+            parsed.scheme, path, url, proxy, merged_headers
+        )
 
-        # For SOCKS5, connect without TLS first, perform handshake, then upgrade
-        if proxy_url and proxy_url.lower().startswith(("socks5://", "socks5h://")):
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(connect_host, connect_port),
-                timeout=self.timeout,
+        if (
+            self._native_tls is not None
+            and parsed.scheme == "https"
+            and native_tls.supports_streaming()
+        ):
+            spec = self._native_spec(
+                method, url, merged_headers, body, proxy_url, timeout
             )
-            from .asyncio_socks5 import socks5_handshake_async
-
-            await socks5_handshake_async(writer, reader, proxy_url, host, port)
-            if parsed.scheme == "https":
-                ssl_ctx = ssl.create_default_context()
-                if not self.verify:
-                    ssl_ctx.check_hostname = False
-                    ssl_ctx.verify_mode = ssl.CERT_NONE
-                tls = self.profile.get("tls", {})
-                ciphers = tls.get("ciphers")
-                if ciphers:
-                    try:
-                        ssl_ctx.set_ciphers(ciphers)
-                    except ssl.SSLError:
-                        try:
-                            ssl_ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-                        except ssl.SSLError:
-                            pass
-                await asyncio.wait_for(
-                    writer.start_tls(ssl_ctx, server_hostname=host),
-                    timeout=self.timeout,
-                )
-        else:
-            ssl_ctx: ssl.SSLContext | None = None
-            if parsed.scheme == "https":
-                ssl_ctx = ssl.create_default_context()
-                if not self.verify:
-                    ssl_ctx.check_hostname = False
-                    ssl_ctx.verify_mode = ssl.CERT_NONE
-                tls = self.profile.get("tls", {})
-                ciphers = tls.get("ciphers")
-                if ciphers:
-                    try:
-                        ssl_ctx.set_ciphers(ciphers)
-                    except ssl.SSLError:
-                        try:
-                            ssl_ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-                        except ssl.SSLError:
-                            pass
-
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(
-                    connect_host,
-                    connect_port,
-                    ssl=ssl_ctx,
-                    server_hostname=host if ssl_ctx else None,
-                ),
-                timeout=self.timeout,
+            return AsyncNativeStreamingResponse(
+                await asyncio.to_thread(native_tls.NativeStream, spec),
+                chunk_size=chunk_size,
             )
+
+        # No ALPN, so the server speaks HTTP/1.1.
+        reader, writer, _ = await self._open_connection(
+            parsed.scheme, host, port, proxy_url, timeout, alpn=False
+        )
 
         # Send HTTP/1.1 request
         req_lines = [f"{method} {target_path} HTTP/1.1\r\n".encode("ascii")]
@@ -873,7 +1003,8 @@ class AsyncClient:
         )
 
     async def close(self) -> None:
-        """Close all HTTP/3 connections."""
+        """Close pooled connections."""
+        self._native_session.close()
         for proto in self._h3_protocols.values():
             try:
                 await proto.close()

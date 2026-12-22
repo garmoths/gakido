@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from .connection import Connection
+from .tls_context import Cert, Verify
 
 
 class ConnectionPool:
@@ -14,13 +15,15 @@ class ConnectionPool:
         self,
         profile: dict,
         timeout: float = 10.0,
-        verify: bool = True,
+        verify: Verify = True,
         max_per_host: int = 4,
+        cert: Cert | None = None,
     ) -> None:
         self.profile = profile
         self.timeout = timeout
         self.verify = verify
         self.max_per_host = max_per_host
+        self.cert = cert
         self._pools: dict[tuple[str, str, int, str | None], list[Connection]] = (
             defaultdict(list)
         )
@@ -41,6 +44,7 @@ class ConnectionPool:
             self.timeout,
             self.verify,
             proxy_url=proxy_url,
+            cert=self.cert,
         )
 
     def release(self, conn: Connection) -> None:

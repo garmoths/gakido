@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import base64
 import json as json_lib
+import time
 import urllib.parse
+import warnings
+from typing import Any, TypeVar
 
 from gakido import native_tls
 from gakido.compression import decode_body, get_accept_encoding
@@ -13,13 +15,18 @@ from gakido.impersonation import (
     apply_ja3_overrides,
     apply_tls_configuration_options,
 )
-from gakido.models import Response
-from gakido.streaming import StreamingResponse
+from gakido.models import Response, ResponseStatus
+from gakido.options import Hooks, Params, Request, RequestDefaults
+from gakido.proxy import add_proxy_authorization
+from gakido.streaming import NativeStreamingResponse, StreamingResponse
+from gakido.tls_context import Cert, Verify
 from gakido.pool import ConnectionPool
 from gakido.utils import parse_url
 from gakido.backoff import retry_with_backoff
 from gakido.rate_limit import TokenBucket, PerHostRateLimiter
 from gakido.cache import CacheController, FileCache
+
+_R = TypeVar("_R", bound=ResponseStatus)
 
 
 def _resolve_tls_backend(tls_backend: str):
@@ -47,6 +54,16 @@ def _resolve_tls_backend(tls_backend: str):
     return None
 
 
+def _warn_ignored_fingerprint(profile: dict, native) -> None:
+    """Warn that the pure-Python path cannot send a custom fingerprint."""
+    ignored = [key for key in ("ja3_str", "akamai_str") if profile.get(key)]
+    if ignored and native is None:
+        warnings.warn(
+            f"{' and '.join(ignored)} need the native TLS backend and are ignored",
+            stacklevel=3,
+        )
+
+
 class Client:
     """
     Minimal synchronous client optimized for deterministic header/TLS behavior.
@@ -54,7 +71,8 @@ class Client:
     Args:
         impersonate: Browser profile to impersonate (default: "chrome_120")
         timeout: Request timeout in seconds
-        verify: Whether to verify SSL certificates
+        verify: Whether to verify SSL certificates, or the path of a CA bundle to
+            verify them with
         max_per_host: Maximum connections per host
         proxies: List of proxy URLs
         ja3: Custom JA3 fingerprint overrides
@@ -74,13 +92,27 @@ class Client:
         cache: Enable HTTP response caching (bool or CacheBackend instance)
         cache_dir: Directory for file-based cache (default: ~/.cache/gakido)
         cache_ttl: Default cache TTL in seconds (default: 3600)
+        base_url: Prefix for request URLs that are not absolute
+        headers: Headers to send with every request
+        params: Query parameters to add to every request
+        cookies: Cookies to send with every request
+        auth: (username, password) for Basic authentication on every request
+        auth_bearer: Token for Bearer authentication on every request
+        cert: Client certificate: a PEM file with certificate and key, or a
+            (certificate, key) pair of paths
+        hooks: Callables to run on every request, as {"request": ..., "response": ...}.
+            Each value is a callable or a list of them. Request hooks get a
+            Request they may change; response hooks get the response. A returned
+            value replaces the argument
+        trust_env: Use proxies from HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY
+            when no proxy is configured (default: False)
     """
 
     def __init__(
         self,
         impersonate: str = "chrome_120",
         timeout: float = 10.0,
-        verify: bool = True,
+        verify: Verify = True,
         max_per_host: int = 4,
         proxies: list[str] | None = None,
         ja3: dict | None = None,
@@ -99,6 +131,15 @@ class Client:
         cache: bool | object = False,
         cache_dir: str | None = None,
         cache_ttl: int = 3600,
+        base_url: str | None = None,
+        headers: dict[str, str] | None = None,
+        params: Params | None = None,
+        cookies: dict[str, str] | None = None,
+        auth: tuple[str, str] | None = None,
+        auth_bearer: str | None = None,
+        cert: Cert | None = None,
+        hooks: Hooks | None = None,
+        trust_env: bool = False,
     ) -> None:
         profile = get_profile(impersonate)
         if force_http1:
@@ -111,6 +152,7 @@ class Client:
             timeout=timeout,
             verify=verify,
             max_per_host=max_per_host,
+            cert=cert,
         )
         self.timeout = timeout
         self.verify = verify
@@ -120,6 +162,19 @@ class Client:
         # stdlib path; "native" requires it; "stdlib" never uses it.
         self.tls_backend = tls_backend
         self._native_tls = _resolve_tls_backend(tls_backend)
+        self._native_session = native_tls.NativeSession()
+        _warn_ignored_fingerprint(self.profile, self._native_tls)
+        self.cert = cert
+        self._defaults = RequestDefaults(
+            base_url=base_url,
+            headers=headers,
+            params=params,
+            cookies=cookies,
+            auth=auth,
+            auth_bearer=auth_bearer,
+            hooks=hooks,
+            trust_env=trust_env,
+        )
         self.proxies = proxies or []
         self.auto_decompress = auto_decompress
         # Retry configuration
@@ -167,7 +222,9 @@ class Client:
         json: object | None = None,
         files: dict[str, bytes | tuple[str, bytes, str | None]] | None = None,
         proxy: str | None = None,
+        timeout: float | None = None,
     ) -> Response:
+        timeout = timeout or self.timeout
         parsed, host, port, path = parse_url(url)
         body: bytes | None = None
         final_headers: dict[str, str] = {"Host": host}
@@ -220,34 +277,22 @@ class Client:
         if not seen_conn:
             merged_headers.insert(1, ("Connection", "keep-alive"))
 
-        # Unified proxy handling (HTTP and SOCKS5)
-        proxy_url: str | None = None
-        target_path = path
-        if proxy or self.proxies:
-            proxy_url = proxy or self.proxies[0]
-            p = urllib.parse.urlparse(proxy_url)
-            if p.scheme.lower() == "http":
-                # HTTP proxy: connect to proxy; use absolute-form request path
-                target_host, target_port = p.hostname or "", p.port or 80
-                target_path = url
-            elif p.scheme.lower() in ("socks5", "socks5h"):
-                # SOCKS5 proxy: connection logic handled in Connection; keep target host/port for pool key
-                target_host, target_port = host, port
-            else:
-                raise ValueError(f"Unsupported proxy scheme: {p.scheme}")
-
-        else:
-            target_host, target_port = host, port
+        target_host, target_port, target_path, proxy_url = self._route(
+            parsed.scheme, host, port, path, url, proxy, merged_headers
+        )
 
         # The native TLS backend (Go + uTLS) manages its own TCP/TLS/HTTP2 and
         # reproduces a byte-accurate browser ClientHello, so route HTTPS through
         # it and bypass the pure-Python connection pool entirely.
         if self._native_tls is not None and parsed.scheme == "https":
-            return self._native_request(method, url, merged_headers, body, proxy_url)
+            return self._native_request(
+                method, url, merged_headers, body, proxy_url, timeout
+            )
 
         conn = self.pool.acquire(
             parsed.scheme, target_host, target_port, proxy_url=proxy_url
         )
+        conn.set_timeout(timeout)
         try:
             response = conn.request(method.upper(), target_path, merged_headers, body)
         except Exception:
@@ -258,6 +303,63 @@ class Client:
             self.pool.release(conn)
         return response
 
+    def _route(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        path: str,
+        url: str,
+        proxy: str | None,
+        headers: list[tuple[str, str]],
+    ) -> tuple[str, int, str, str | None]:
+        """
+        Resolve the proxy for a request.
+
+        Returns the host, port and request target for the pure-Python path, and
+        the proxy URL. Adds proxy credentials to ``headers`` for plain HTTP; for
+        HTTPS they only go into the CONNECT request.
+        """
+        if not proxy and not self.proxies:
+            return host, port, path, None
+        proxy_url = proxy or self.proxies[0]
+        p = urllib.parse.urlparse(proxy_url)
+        if p.scheme.lower() in ("socks5", "socks5h"):
+            # Connection does the handshake; keep the target as the pool key.
+            return host, port, path, proxy_url
+        if p.scheme.lower() != "http":
+            raise ValueError(f"Unsupported proxy scheme: {p.scheme}")
+        if scheme == "https":
+            # Connection opens a CONNECT tunnel to the target.
+            return host, port, path, proxy_url
+        # Plain HTTP: send the request to the proxy, in absolute form.
+        add_proxy_authorization(headers, proxy_url)
+        return p.hostname or "", p.port or 80, url, proxy_url
+
+    def _native_spec(
+        self,
+        method: str,
+        url: str,
+        merged_headers: list[tuple[str, str]],
+        body: bytes | None,
+        proxy_url: str | None,
+        timeout: float | None,
+    ) -> dict:
+        return native_tls.build_spec(
+            self.profile,
+            method,
+            url,
+            merged_headers,
+            body,
+            proxy=proxy_url,
+            timeout=timeout or self.timeout,
+            verify=self.verify,
+            cert=self.cert,
+            force_http1=self.force_http1,
+            auto_decompress=self.auto_decompress,
+            session_id=self._native_session.id,
+        )
+
     def _native_request(
         self,
         method: str,
@@ -265,22 +367,10 @@ class Client:
         merged_headers: list[tuple[str, str]],
         body: bytes | None,
         proxy_url: str | None,
+        timeout: float | None = None,
     ) -> Response:
         """Perform an HTTPS request through the native TLS backend."""
-        spec = {
-            "method": method.upper(),
-            "url": url,
-            "headers": [[name, value] for name, value in merged_headers],
-            "header_order": [name for name, _ in merged_headers],
-            "body_b64": base64.b64encode(body).decode("ascii") if body else "",
-            "profile": self.profile.get("tls_client_profile", "chrome_120"),
-            "proxy": proxy_url or "",
-            "timeout_seconds": int(self.timeout) if self.timeout else 30,
-            "insecure_skip_verify": not self.verify,
-            "force_http1": self.force_http1,
-            "follow_redirects": False,
-            "permute_extensions": self.profile.get("tls_permute_extensions", False),
-        }
+        spec = self._native_spec(method, url, merged_headers, body, proxy_url, timeout)
         result = self._native_tls.request(spec)
 
         raw_headers = [(name, value) for name, value in result.get("headers", [])]
@@ -297,6 +387,18 @@ class Client:
         version = "2" if "2" in proto else "1.1"
         return Response(result.get("status", 0), "", version, raw_headers, raw_body)
 
+    def _prepare(self, *args: Any) -> Request:
+        """Combine a request with the client's defaults and run request hooks."""
+        request = self._defaults.run_hooks("request", self._defaults.build(*args))
+        self._defaults.resolve_proxy(request, self.proxies)
+        return request
+
+    def _finish(self, response: _R, url: str, started: float) -> _R:
+        """Record where a response came from and run response hooks."""
+        response.url = url
+        response.elapsed = time.perf_counter() - started
+        return self._defaults.run_hooks("response", response)
+
     def request(
         self,
         method: str,
@@ -306,6 +408,11 @@ class Client:
         json: object | None = None,
         files: dict[str, bytes | tuple[str, bytes, str | None]] | None = None,
         proxy: str | None = None,
+        params: Params | None = None,
+        cookies: dict[str, str] | None = None,
+        auth: tuple[str, str] | None = None,
+        auth_bearer: str | None = None,
+        timeout: float | None = None,
     ) -> Response:
         """
         Make an HTTP request with optional retry logic and caching.
@@ -318,10 +425,24 @@ class Client:
             json: JSON-serializable object to send as request body
             files: Multipart files
             proxy: Override proxy URL
+            params: Query parameters to add to the URL
+            cookies: Cookies to send, in addition to a Cookie header
+            auth: (username, password) for Basic authentication
+            auth_bearer: Token for Bearer authentication
+            timeout: Timeout in seconds, instead of the client's
 
         Returns:
             Response object
         """
+        request = self._prepare(
+            method, url, headers, data, json, files, proxy,
+            params, cookies, auth, auth_bearer,
+        )  # fmt: skip
+        method, url, headers = request.method, request.url, request.headers
+        data, json, files = request.data, request.json, request.files
+        proxy = request.proxy
+        started = time.perf_counter()
+
         # Check cache for GET/HEAD requests (only if no request body)
         if (
             self._cache
@@ -332,7 +453,7 @@ class Client:
         ):
             cached_response = self._cache.get_cached_response(method, url, headers)
             if cached_response is not None:
-                return cached_response
+                return self._finish(cached_response, url, started)
 
         # Apply rate limiting
         if self._rate_limiter is not None:
@@ -344,7 +465,7 @@ class Client:
         if self.max_retries <= 0:
             # No retries, call directly
             response = self._make_request(
-                method, url, headers, data, json, files, proxy
+                method, url, headers, data, json, files, proxy, timeout
             )
         else:
             # Apply retry decorator
@@ -355,14 +476,14 @@ class Client:
                 jitter=self.retry_jitter,
             )
             response = retry_decorator(self._make_request)(
-                method, url, headers, data, json, files, proxy
+                method, url, headers, data, json, files, proxy, timeout
             )
 
         # Store in cache if enabled
         if self._cache:
             self._cache.cache_response(method, url, headers, response, self._cache_ttl)
 
-        return response
+        return self._finish(response, url, started)
 
     def stream(
         self,
@@ -372,6 +493,11 @@ class Client:
         data: bytes | str | dict[str, str] | None = None,
         proxy: str | None = None,
         chunk_size: int = 8192,
+        params: Params | None = None,
+        cookies: dict[str, str] | None = None,
+        auth: tuple[str, str] | None = None,
+        auth_bearer: str | None = None,
+        timeout: float | None = None,
     ) -> StreamingResponse:
         """
         Make a streaming HTTP request without loading entire body into memory.
@@ -383,6 +509,12 @@ class Client:
             data: Request body
             proxy: Override proxy URL
             chunk_size: Size of chunks to yield (default: 8192)
+            params: Query parameters to add to the URL
+            cookies: Cookies to send, in addition to a Cookie header
+            auth: (username, password) for Basic authentication
+            auth_bearer: Token for Bearer authentication
+            timeout: Timeout in seconds for the headers and for each read, instead
+                of the client's
 
         Returns:
             StreamingResponse object - must be closed after use
@@ -392,6 +524,19 @@ class Client:
                 for chunk in response.iter_bytes():
                     process(chunk)
         """
+        request = self._prepare(
+            method, url, headers, data, None, None, proxy,
+            params, cookies, auth, auth_bearer,
+        )  # fmt: skip
+        started = time.perf_counter()
+        response = self._open_stream(request, chunk_size, timeout or self.timeout)
+        return self._finish(response, request.url, started)
+
+    def _open_stream(
+        self, request: Request, chunk_size: int, timeout: float
+    ) -> StreamingResponse:
+        method, url, headers = request.method, request.url, request.headers
+        data, proxy = request.data, request.proxy
         parsed, host, port, path = parse_url(url)
         body: bytes | None = None
         final_headers: dict[str, str] = {"Host": host}
@@ -430,21 +575,23 @@ class Client:
         if not seen_conn:
             merged_headers.insert(1, ("Connection", "keep-alive"))
 
-        # Proxy handling
-        proxy_url: str | None = None
-        target_path = path
-        if proxy or self.proxies:
-            proxy_url = proxy or self.proxies[0]
-            p = urllib.parse.urlparse(proxy_url)
-            if p.scheme.lower() == "http":
-                target_host, target_port = p.hostname or "", p.port or 80
-                target_path = url
-            elif p.scheme.lower() in ("socks5", "socks5h"):
-                target_host, target_port = host, port
-            else:
-                raise ValueError(f"Unsupported proxy scheme: {p.scheme}")
-        else:
-            target_host, target_port = host, port
+        target_host, target_port, target_path, proxy_url = self._route(
+            parsed.scheme, host, port, path, url, proxy, merged_headers
+        )
+
+        if (
+            self._native_tls is not None
+            and parsed.scheme == "https"
+            and native_tls.supports_streaming()
+        ):
+            return NativeStreamingResponse(
+                native_tls.NativeStream(
+                    self._native_spec(
+                        method, url, merged_headers, body, proxy_url, timeout
+                    )
+                ),
+                chunk_size=chunk_size,
+            )
 
         from gakido.connection import Connection
 
@@ -453,9 +600,10 @@ class Client:
             target_port,
             parsed.scheme,
             self.profile,
-            self.timeout,
+            timeout,
             self.verify,
             proxy_url=proxy_url,
+            cert=self.cert,
         )
 
         return conn.stream(
@@ -468,9 +616,15 @@ class Client:
         )
 
     def get(
-        self, url: str, headers: dict[str, str] | None = None, proxy: str | None = None
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        proxy: str | None = None,
+        **kwargs: Any,
     ) -> Response:
-        return self.request("GET", url, headers=headers, data=None, proxy=proxy)
+        return self.request(
+            "GET", url, headers=headers, data=None, proxy=proxy, **kwargs
+        )
 
     def post(
         self,
@@ -479,13 +633,35 @@ class Client:
         data: bytes | str | dict[str, str] | None = None,
         json: object | None = None,
         proxy: str | None = None,
+        **kwargs: Any,
     ) -> Response:
         return self.request(
-            "POST", url, headers=headers, data=data, json=json, proxy=proxy
+            "POST", url, headers=headers, data=data, json=json, proxy=proxy, **kwargs
         )
+
+    def put(self, url: str, **kwargs: Any) -> Response:
+        """Send a PUT request. Takes the arguments of :meth:`request`."""
+        return self.request("PUT", url, **kwargs)
+
+    def patch(self, url: str, **kwargs: Any) -> Response:
+        """Send a PATCH request. Takes the arguments of :meth:`request`."""
+        return self.request("PATCH", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> Response:
+        """Send a DELETE request. Takes the arguments of :meth:`request`."""
+        return self.request("DELETE", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> Response:
+        """Send a HEAD request. Takes the arguments of :meth:`request`."""
+        return self.request("HEAD", url, **kwargs)
+
+    def options(self, url: str, **kwargs: Any) -> Response:
+        """Send a OPTIONS request. Takes the arguments of :meth:`request`."""
+        return self.request("OPTIONS", url, **kwargs)
 
     def close(self) -> None:
         self.pool.close()
+        self._native_session.close()
 
     def clear_cache(self) -> None:
         """Clear all cached responses."""

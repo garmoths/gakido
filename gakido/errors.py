@@ -26,5 +26,13 @@ class HTTPError(GakidoError):
     """Raised for HTTP-level issues."""
 
 
+class HTTPStatusError(HTTPError):
+    """Raised by ``raise_for_status()`` for 4xx and 5xx responses."""
+
+    def __init__(self, message: str, response) -> None:
+        super().__init__(message)
+        self.response = response
+
+
 class HTTP3NotAvailableError(GakidoError):
     """Raised when HTTP/3 is requested but aioquic is not installed."""

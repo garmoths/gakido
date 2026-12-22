@@ -6,6 +6,9 @@ from .client import Client
 from .aio import AsyncClient
 from .cookies import CookieJar
 from .models import Response
+from .options import join_url
+from .streaming import AsyncStreamingResponse, StreamingResponse
+from .utils import parse_url
 
 
 class Session:
@@ -38,15 +41,16 @@ class Session:
         self.auto_referer = auto_referer
         self._last_url: str | None = None
         self._cookie_file: str | Path | None = cookie_file
+        self._base_url: str | None = client_kwargs.get("base_url")
 
-    def request(
-        self, method: str, url: str, headers: dict[str, str] | None = None, **kwargs
-    ) -> Response:
+    def _prepare(
+        self, url: str, headers: dict[str, str] | None
+    ) -> tuple[str, str, dict[str, str]]:
+        """Return the full URL, its host, and headers with cookies and referer."""
         hdrs = dict(headers or {})
-        # Attach Cookie header if present for host.
-        from .utils import parse_url
-
+        url = join_url(self._base_url, url)
         _, host, _, _ = parse_url(url)
+        # Attach Cookie header if present for host.
         cookie_header = self.cookies.cookie_header(host)
         if cookie_header and "Cookie" not in {k.title() for k in hdrs}:
             hdrs["Cookie"] = cookie_header
@@ -55,11 +59,26 @@ class Session:
         if self.auto_referer and self._last_url is not None:
             if "Referer" not in {k.title() for k in hdrs}:
                 hdrs["Referer"] = self._last_url
+        return url, host, hdrs
 
+    def request(
+        self, method: str, url: str, headers: dict[str, str] | None = None, **kwargs
+    ) -> Response:
+        url, host, hdrs = self._prepare(url, headers)
         resp = self.client.request(method, url, headers=hdrs, **kwargs)
         # Capture Set-Cookie
         self.cookies.set_from_headers(resp.raw_headers, host)
         # Store current URL for next request's Referer
+        self._last_url = url
+        return resp
+
+    def stream(
+        self, method: str, url: str, headers: dict[str, str] | None = None, **kwargs
+    ) -> StreamingResponse:
+        """Like :meth:`request`, but the body is read as it arrives."""
+        url, host, hdrs = self._prepare(url, headers)
+        resp = self.client.stream(method, url, headers=hdrs, **kwargs)
+        self.cookies.set_from_headers(resp.raw_headers, host)
         self._last_url = url
         return resp
 
@@ -76,6 +95,21 @@ class Session:
         **kwargs,
     ) -> Response:
         return self.request("POST", url, headers=headers, data=data, **kwargs)
+
+    def put(self, url: str, **kwargs) -> Response:
+        return self.request("PUT", url, **kwargs)
+
+    def patch(self, url: str, **kwargs) -> Response:
+        return self.request("PATCH", url, **kwargs)
+
+    def delete(self, url: str, **kwargs) -> Response:
+        return self.request("DELETE", url, **kwargs)
+
+    def head(self, url: str, **kwargs) -> Response:
+        return self.request("HEAD", url, **kwargs)
+
+    def options(self, url: str, **kwargs) -> Response:
+        return self.request("OPTIONS", url, **kwargs)
 
     def save_cookies(self, cookie_file: str | Path | None = None) -> None:
         """Save cookies to JSON file.
@@ -133,14 +167,16 @@ class AsyncSession:
         self.auto_referer = auto_referer
         self._last_url: str | None = None
         self._cookie_file: str | Path | None = cookie_file
+        self._base_url: str | None = client_kwargs.get("base_url")
 
-    async def request(
-        self, method: str, url: str, headers: dict[str, str] | None = None, **kwargs
-    ) -> Response:
+    def _prepare(
+        self, url: str, headers: dict[str, str] | None
+    ) -> tuple[str, str, dict[str, str]]:
+        """Return the full URL, its host, and headers with cookies and referer."""
         hdrs = dict(headers or {})
-        from .utils import parse_url
-
+        url = join_url(self._base_url, url)
         _, host, _, _ = parse_url(url)
+        # Attach Cookie header if present for host.
         cookie_header = self.cookies.cookie_header(host)
         if cookie_header and "Cookie" not in {k.title() for k in hdrs}:
             hdrs["Cookie"] = cookie_header
@@ -149,11 +185,26 @@ class AsyncSession:
         if self.auto_referer and self._last_url is not None:
             if "Referer" not in {k.title() for k in hdrs}:
                 hdrs["Referer"] = self._last_url
+        return url, host, hdrs
 
+    async def request(
+        self, method: str, url: str, headers: dict[str, str] | None = None, **kwargs
+    ) -> Response:
+        url, host, hdrs = self._prepare(url, headers)
         resp = await self.client.request(method, url, headers=hdrs, **kwargs)
         # Capture Set-Cookie
         self.cookies.set_from_headers(resp.raw_headers, host)
         # Store current URL for next request's Referer
+        self._last_url = url
+        return resp
+
+    async def stream(
+        self, method: str, url: str, headers: dict[str, str] | None = None, **kwargs
+    ) -> AsyncStreamingResponse:
+        """Like :meth:`request`, but the body is read as it arrives."""
+        url, host, hdrs = self._prepare(url, headers)
+        resp = await self.client.stream(method, url, headers=hdrs, **kwargs)
+        self.cookies.set_from_headers(resp.raw_headers, host)
         self._last_url = url
         return resp
 
@@ -170,6 +221,21 @@ class AsyncSession:
         **kwargs,
     ) -> Response:
         return await self.request("POST", url, headers=headers, data=data, **kwargs)
+
+    async def put(self, url: str, **kwargs) -> Response:
+        return await self.request("PUT", url, **kwargs)
+
+    async def patch(self, url: str, **kwargs) -> Response:
+        return await self.request("PATCH", url, **kwargs)
+
+    async def delete(self, url: str, **kwargs) -> Response:
+        return await self.request("DELETE", url, **kwargs)
+
+    async def head(self, url: str, **kwargs) -> Response:
+        return await self.request("HEAD", url, **kwargs)
+
+    async def options(self, url: str, **kwargs) -> Response:
+        return await self.request("OPTIONS", url, **kwargs)
 
     def save_cookies(self, cookie_file: str | Path | None = None) -> None:
         """Save cookies to JSON file.

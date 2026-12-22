@@ -3,14 +3,17 @@ from __future__ import annotations
 import socket
 import ssl
 import time
+import urllib.parse
 from collections.abc import Iterable
 
 from .compression import decode_body
 from .errors import ConnectionError, ProtocolError, TLSNegotiationError
-from .models import Response
+from .models import Response, has_no_body
+from .proxy import check_connect_response, connect_request, is_http_proxy
 from .streaming import StreamingResponse
 from .http2 import HTTP2Connection
 from .socks5 import socks5_handshake
+from .tls_context import Cert, Verify, create_context
 
 
 class Connection:
@@ -25,8 +28,9 @@ class Connection:
         scheme: str,
         profile: dict,
         timeout: float = 10.0,
-        verify: bool = True,
+        verify: Verify = True,
         proxy_url: str | None = None,
+        cert: Cert | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -35,6 +39,7 @@ class Connection:
         self.timeout = timeout
         self.verify = verify
         self.proxy_url = proxy_url
+        self.cert = cert
         self.sock: socket.socket | ssl.SSLSocket | None = None
         self.negotiated_protocol: str | None = None
         self._h2conn: HTTP2Connection | None = None
@@ -42,19 +47,10 @@ class Connection:
         self.closed = True
 
     def connect(self) -> None:
-        raw = self._open_tcp()
-
-        # Perform SOCKS5 handshake if applicable
-        if self.proxy_url and self.proxy_url.lower().startswith(
-            ("socks5://", "socks5h://")
-        ):
-            socks5_handshake(raw, self.proxy_url, self.host, self.port)
+        raw = self._open_transport()
 
         if self.scheme == "https":
-            context = ssl.create_default_context()
-            if not self.verify:
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
+            context = create_context(self.verify, self.cert)
             tls = self.profile.get("tls", {})
             ciphers = tls.get("ciphers")
             if ciphers:
@@ -97,11 +93,8 @@ class Connection:
             except ssl.SSLError:
                 # Retry once with a fresh TCP socket and clean default context (no custom ciphers).
                 raw.close()
-                raw = self._open_tcp()
-                fallback_ctx = ssl.create_default_context()
-                if not self.verify:
-                    fallback_ctx.check_hostname = False
-                    fallback_ctx.verify_mode = ssl.CERT_NONE
+                raw = self._open_transport()
+                fallback_ctx = create_context(self.verify, self.cert)
                 try:
                     wrapped = fallback_ctx.wrap_socket(raw, server_hostname=self.host)
                 except ssl.SSLError as exc:
@@ -114,6 +107,12 @@ class Connection:
 
         self.sock.settimeout(self.timeout)
         self.closed = False
+
+    def set_timeout(self, timeout: float) -> None:
+        """Change the socket timeout, also on an open connection."""
+        self.timeout = timeout
+        if self.sock is not None:
+            self.sock.settimeout(timeout)
 
     def request(
         self,
@@ -157,7 +156,7 @@ class Connection:
             except OSError as exc:
                 self.close()
                 raise ConnectionError(f"Send failed: {exc}") from exc
-            response = self._read_response()
+            response = self._read_response(method)
         # Respect Connection: close
         if response.headers.get("connection", "").lower() == "close":
             self.close()
@@ -235,7 +234,7 @@ class Connection:
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def _read_response(self) -> Response:
+    def _read_response(self, method: str = "GET") -> Response:
         status_line = self._readline()
         if not status_line:
             raise ProtocolError("Empty response")
@@ -264,7 +263,9 @@ class Connection:
         header_map = {k.lower(): v for k, v in headers}
         body: bytes
         transfer_encoding = header_map.get("transfer-encoding", "").lower()
-        if "chunked" in transfer_encoding:
+        if has_no_body(method, status_code):
+            body = b""
+        elif "chunked" in transfer_encoding:
             body = self._read_chunked_body()
         elif "content-length" in header_map:
             try:
@@ -377,8 +378,41 @@ class Connection:
                 self.sock = None
         self.closed = True
 
+    def _open_transport(self) -> socket.socket:
+        """Open a socket to the target, through the proxy if there is one."""
+        raw = self._open_tcp()
+        if not self.proxy_url:
+            return raw
+        try:
+            if self.proxy_url.lower().startswith(("socks5://", "socks5h://")):
+                socks5_handshake(raw, self.proxy_url, self.host, self.port)
+            elif self.scheme == "https" and is_http_proxy(self.proxy_url):
+                raw.sendall(connect_request(self.proxy_url, self.host, self.port))
+                check_connect_response(self._read_connect_head(raw))
+        except OSError as exc:
+            raw.close()
+            if isinstance(exc, ConnectionError):
+                raise
+            raise ConnectionError(f"Proxy handshake failed: {exc}") from exc
+        except Exception:
+            raw.close()
+            raise
+        return raw
+
+    @staticmethod
+    def _read_connect_head(sock: socket.socket) -> bytes:
+        # Byte by byte: anything after the blank line belongs to the TLS stream.
+        head = bytearray()
+        while not head.endswith(b"\r\n\r\n"):
+            byte = sock.recv(1)
+            if not byte or len(head) >= 65536:
+                raise ConnectionError("Proxy closed the connection during CONNECT")
+            head += byte
+        return bytes(head)
+
     def _open_tcp(self) -> socket.socket:
-        # If using SOCKS5 proxy, connect to the proxy instead of the target
+        # Connect to the proxy instead of the target. For plain HTTP through an
+        # HTTP proxy, host and port already are the proxy's.
         if self.proxy_url and self.proxy_url.lower().startswith(
             ("socks5://", "socks5h://")
         ):
@@ -386,6 +420,9 @@ class Connection:
 
             proxy_host, proxy_port, _, _ = _parse_socks5_url(self.proxy_url)
             target_host, target_port = proxy_host, proxy_port
+        elif self.scheme == "https" and is_http_proxy(self.proxy_url):
+            proxy = urllib.parse.urlsplit(str(self.proxy_url))
+            target_host, target_port = proxy.hostname or "", proxy.port or 80
         else:
             target_host, target_port = self.host, self.port
         try:

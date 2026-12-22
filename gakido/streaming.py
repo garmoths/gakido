@@ -5,13 +5,16 @@ from collections.abc import AsyncIterator, Iterator
 from typing import TYPE_CHECKING
 
 from .compression import decode_body
+from .models import ResponseStatus
 
 if TYPE_CHECKING:
     import socket
     import ssl
 
+    from .native_tls import NativeStream
 
-class StreamingResponse:
+
+class StreamingResponse(ResponseStatus):
     """
     Streaming HTTP response that yields chunks without loading entire body into memory.
 
@@ -231,7 +234,7 @@ class StreamingResponse:
         return f"<StreamingResponse [{self.status_code}]>"
 
 
-class AsyncStreamingResponse:
+class AsyncStreamingResponse(ResponseStatus):
     """
     Async streaming HTTP response that yields chunks without loading entire body into memory.
 
@@ -423,3 +426,59 @@ class AsyncStreamingResponse:
 
     def __repr__(self) -> str:
         return f"<AsyncStreamingResponse [{self.status_code}]>"
+
+
+class NativeStreamingResponse(StreamingResponse):
+    """
+    Streaming response read from the native TLS backend.
+
+    The backend decompresses the body as it arrives, so chunks are decoded
+    unless ``auto_decompress`` is off.
+    """
+
+    def __init__(self, stream: NativeStream, chunk_size: int = 8192) -> None:
+        self.status_code = stream.status
+        self.reason = ""
+        self.http_version = stream.http_version
+        self.raw_headers = stream.headers
+        self._stream = stream
+        self._chunk_size = chunk_size
+        self._closed = False
+
+    def iter_bytes(self, chunk_size: int | None = None) -> Iterator[bytes]:
+        if self._closed:
+            raise RuntimeError("Response has been closed")
+        while chunk := self._stream.read(chunk_size or self._chunk_size):
+            yield chunk
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._stream.close()
+
+
+class AsyncNativeStreamingResponse(AsyncStreamingResponse):
+    """Async version of :class:`NativeStreamingResponse`; reads run in a thread."""
+
+    def __init__(self, stream: NativeStream, chunk_size: int = 8192) -> None:
+        self.status_code = stream.status
+        self.reason = ""
+        self.http_version = stream.http_version
+        self.raw_headers = stream.headers
+        self._stream = stream
+        self._chunk_size = chunk_size
+        self._closed = False
+
+    async def aiter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
+        if self._closed:
+            raise RuntimeError("Response has been closed")
+        while chunk := await asyncio.to_thread(
+            self._stream.read, chunk_size or self._chunk_size
+        ):
+            yield chunk
+
+    async def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            # Also unblocks a read still running in its thread.
+            await asyncio.to_thread(self._stream.close)

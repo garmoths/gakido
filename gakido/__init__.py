@@ -1,4 +1,7 @@
+from gakido.api import delete, get, head, options, patch, post, put, request
 from gakido.client import Client
+from gakido.errors import HTTPStatusError
+from gakido.options import Request
 from gakido.session import Session, AsyncSession
 from gakido.fingerprints import ExtraFingerprints
 from gakido.aio import AsyncClient
@@ -46,4 +49,14 @@ __all__ = [
     "MemoryCache",
     "FileCache",
     "CacheController",
+    "HTTPStatusError",
+    "Request",
+    "request",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
 ]

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from .errors import HTTP3NotAvailableError, ProtocolError
 from .models import Response
+from .tls_context import Verify
 
 # Lazy import for optional dependency
 _aioquic_available: bool | None = None
@@ -126,7 +127,7 @@ class HTTP3Protocol:
         self,
         host: str,
         port: int = 443,
-        verify: bool = True,
+        verify: Verify = True,
         timeout: float = 10.0,
         profile: dict | None = None,
     ) -> None:
@@ -154,6 +155,7 @@ class HTTP3Protocol:
             is_client=True,
             alpn_protocols=["h3"],
             verify_mode=ssl.CERT_REQUIRED if self.verify else ssl.CERT_NONE,
+            cafile=self.verify if isinstance(self.verify, str) else None,
         )
 
         # Apply HTTP/3 profile settings if available
@@ -305,7 +307,7 @@ async def http3_request(
     path: str,
     headers: Iterable[tuple[str, str]],
     body: bytes | None = None,
-    verify: bool = True,
+    verify: Verify = True,
     timeout: float = 10.0,
     profile: dict | None = None,
 ) -> Response:
