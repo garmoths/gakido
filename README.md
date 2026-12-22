@@ -5,14 +5,16 @@ High-performance CPython HTTP client focused on browser impersonation, anti-bot 
 ### Features
 - Browser profiles (Chrome/Firefox/Safari/Edge/Tor aliases)
 - **Native TLS backend (Go + uTLS)** for byte-accurate browser JA3/JA4 ClientHello and HTTP/2 fingerprints — the pure-Python `ssl` path cannot reproduce these
-- JA3/Akamai-style TLS overrides (`tls_configuration_options`, `ExtraFingerprints`)
+- Custom JA3 and Akamai HTTP/2 fingerprints (`tls_configuration_options`)
 - HTTP/1.1, HTTP/2, and **HTTP/3 (QUIC)** support
 - HTTP/3 optimized for Cloudflare and CDN targets
 - **Automatic compression** (gzip, deflate, brotli) with profile-based Accept-Encoding
-- Sync + async clients, connection pooling
+- Sync + async clients, connection pooling, module-level functions (`gakido.get(...)`)
+- Query parameters, cookies, Basic/Bearer auth, base URL, hooks, per-request timeouts
+- CA bundles and client certificates
 - Multipart uploads
 - Minimal WebSocket client
-- **96 browser profiles** (24 base + 72 aliases) for Chrome, Firefox, Safari, Edge, Opera, Brave, Vivaldi, Tor
+- **106 browser profiles** (28 base + 78 aliases) for Chrome, Firefox, Safari, Edge, Opera, Brave, Vivaldi, Tor
 - [Antibot benchmark](docs/antibot-benchmark.md) for testing impersonation against detection systems
 
 ### Install
@@ -62,20 +64,50 @@ with Client() as c:
     print(r.json())
 ```
 
-### TLS overrides (JA3-like)
+### Request options
 ```python
-from gakido import Client, ExtraFingerprints
+import gakido
+from gakido import Client
 
-ja3_str = "771,4866-4867-4865-49196,0-11-10,29,0"
-extra_fp = ExtraFingerprints(alpn=["http/1.1"])
+r = gakido.get("https://httpbin.org/get", params={"q": "x"}, timeout=5)  # one-off
+r.raise_for_status()
+
+with Client(
+    impersonate="chrome_154",
+    base_url="https://httpbin.org",
+    headers={"X-App": "demo"},
+    auth=("user", "pass"),          # or auth_bearer="token"
+    hooks={"response": lambda r: print(r.status_code, r.url, r.elapsed)},
+) as c:
+    c.put("/put", json={"a": 1}, cookies={"k": "v"})
+```
+
+See the [user guide](docs/user-guide.md#request-options) for all of them.
+
+### Custom TLS and HTTP/2 fingerprints
+```python
+from gakido import Client
+
+# version,ciphers,extensions,curves,point formats
+ja3_str = (
+    "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
+    "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-21,29-23-24,0"
+)
+# settings|window update|priority|pseudo-header order
+akamai_str = "1:65536;4:131072;5:16384|12517377|0|m,p,a,s"
 
 c = Client(
-    impersonate="chrome_120",
-    tls_configuration_options={"ja3_str": ja3_str, "extra_fp": extra_fp},
+    impersonate="chrome_144",
+    tls_configuration_options={"ja3_str": ja3_str, "akamai_str": akamai_str},
 )
-r = c.get("https://tls.browserleaks.com/json")
-print(r.json().get("ja3_hash"))
+r = c.get("https://tls.peet.ws/api/all")
+print(r.json()["tls"]["ja3"] == ja3_str)
 ```
+
+Both strings need the native TLS backend; without it gakido warns and ignores
+them. A JA3 string only lists extension numbers, so their contents (signature
+algorithms, key shares, ...) come from the impersonated profile. The `ja3` dict and
+`extra_fp` adjust the pure-Python path only.
 
 ### Native TLS backend (browser-accurate JA3/JA4)
 
@@ -165,6 +197,10 @@ async_client = AsyncClient(proxy_pool=[
 r = await async_client.get("http://httpbin.org/ip")
 print(r.text)
 ```
+
+Credentials in the URL (`http://user:pass@host:port`) work with all three. HTTPS
+goes through an HTTP proxy in a CONNECT tunnel. Set `trust_env=True` to use
+`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`.
 
 ### Retry with Exponential Backoff
 

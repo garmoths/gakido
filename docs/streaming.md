@@ -48,6 +48,7 @@ asyncio.run(download())
 | `http_version` | `str` | HTTP version (e.g., "1.1") |
 | `headers` | `dict[str, str]` | Response headers (case-insensitive keys) |
 | `raw_headers` | `list[tuple[str, str]]` | Headers in original order |
+| `url`, `elapsed`, `ok`, `cookies` | | As on a normal response; `elapsed` is the time until the headers |
 
 ### Methods
 
@@ -200,10 +201,10 @@ with client.stream("GET", url) as response:
 
 1. **Always close the response**: Use context managers (`with`/`async with`) to ensure resources are released.
 
-2. **Connection not reused**: Streaming responses do not return the connection to the pool. Each stream creates a new connection.
+2. **Connection reuse**: With the native TLS backend, a stream that was read to the end leaves its connection for later requests. On the pure-Python path each stream opens a new connection.
 
 3. **Headers available immediately**: Response headers are parsed before streaming begins, so you can check status codes and content-length before consuming the body.
 
-4. **HTTP/2 limitation**: Streaming is currently only supported for HTTP/1.1 in the sync client. The async client supports HTTP/1.1 streaming.
+4. **HTTP/2**: HTTPS streams use the native TLS backend when it is available, with HTTP/2 and the browser fingerprint. The pure-Python path streams over HTTP/1.1 only.
 
 5. **Memory efficiency**: For truly large files, use small chunk sizes and write directly to disk rather than accumulating in memory.

@@ -14,9 +14,10 @@ with Client(impersonate="chrome_120") as c:
 
 ## Features
 
-- [96 browser profiles](profiles.md) (Chrome/Firefox/Safari/Edge/Opera/Brave/Vivaldi/Tor)
+- [106 browser profiles](profiles.md) (Chrome/Firefox/Safari/Edge/Opera/Brave/Vivaldi/Tor)
 - [Sec-CH-UA client hints & Canvas/WebGL fingerprints](client-hints.md) for better impersonation
-- JA3/Akamai-like overrides via `tls_configuration_options`
+- Custom JA3 and Akamai fingerprints via `tls_configuration_options`
+- [Query parameters, auth, base URL, hooks and per-request timeouts](user-guide.md#request-options)
 - HTTP/1.1 and HTTP/2 (ALPN) plus optional native HTTP fast-path
 - Async client
 - [Cookie persistence](cookies.md) with JSON file storage

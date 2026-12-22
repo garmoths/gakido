@@ -1,6 +1,6 @@
 # Browser Profiles
 
-Gakido includes **24 base browser profiles** with **72 aliases** for a total of **96 available profile names**.
+Gakido includes **28 base browser profiles** with **78 aliases** for a total of **106 available profile names**.
 
 ## Quick Reference
 
@@ -8,7 +8,7 @@ Gakido includes **24 base browser profiles** with **72 aliases** for a total of 
 from gakido import Client
 
 # Use any profile by name
-client = Client(impersonate="chrome_144")
+client = Client(impersonate="chrome_154")
 client = Client(impersonate="firefox_147")
 client = Client(impersonate="safari_184_macos")
 client = Client(impersonate="brave_131")
@@ -18,19 +18,19 @@ client = Client(impersonate="brave_131")
 
 | Browser | Base Profiles | Aliases | Total |
 |---------|---------------|---------|-------|
-| Chrome | 6 | 26 | 32 |
-| Firefox | 5 | 10 | 15 |
-| Safari | 6 | 12 | 18 |
-| Edge | 3 | 10 | 13 |
+| Chrome | 10 | 35 | 45 |
+| Firefox | 5 | 9 | 14 |
+| Safari | 6 | 15 | 21 |
+| Edge | 3 | 9 | 12 |
 | Opera | 1 | 3 | 4 |
 | Brave | 1 | 3 | 4 |
 | Vivaldi | 1 | 2 | 3 |
 | Tor | 1 | 2 | 3 |
-| **Total** | **24** | **72** | **96** |
+| **Total** | **28** | **78** | **106** |
 
 ---
 
-## Chrome Profiles (6 base + 26 aliases)
+## Chrome Profiles (10 base + 35 aliases)
 
 ### Base Profiles
 
@@ -42,6 +42,10 @@ client = Client(impersonate="brave_131")
 | `chrome_131_windows` | Windows | ✅ | Chrome 131 on Windows 10 |
 | `chrome_136_linux` | Linux | ✅ | Chrome 136 on Linux x86_64 |
 | `chrome_144` | macOS | ✅ | Chrome 144 on macOS (latest 2025) |
+| `chrome_152` | macOS | ✅ | Chrome 152 on macOS |
+| `chrome_152_windows` | Windows | ✅ | Chrome 152 on Windows |
+| `chrome_154` | macOS | ✅ | Chrome 154 on macOS |
+| `chrome_154_windows` | Windows | ✅ | Chrome 154 on Windows |
 
 ### Aliases
 
@@ -55,13 +59,19 @@ chrome134, chrome135, chrome136, chrome136_linux → chrome_136_linux
 
 chrome144, chrome144_macos → chrome_144
 
+chrome152, chrome152_macos → chrome_152
+chrome152_windows → chrome_152_windows
+
+chrome154, chrome154_macos → chrome_154
+chrome154_windows → chrome_154_windows
+
 chrome99_android, chrome131_android, chrome132_android, chrome133_android,
 chrome134_android, chrome135_android, chrome144_android → chrome_120_android
 ```
 
 ---
 
-## Firefox Profiles (5 base + 10 aliases)
+## Firefox Profiles (5 base + 9 aliases)
 
 ### Base Profiles
 
@@ -87,7 +97,7 @@ firefox135_android, firefox147_android → firefox_135_android
 
 ---
 
-## Safari Profiles (6 base + 12 aliases)
+## Safari Profiles (6 base + 15 aliases)
 
 ### Base Profiles
 
@@ -118,7 +128,7 @@ safari184_ipad, safari186_ipad → safari_184_ipad
 
 ---
 
-## Edge Profiles (3 base + 10 aliases)
+## Edge Profiles (3 base + 9 aliases)
 
 ### Base Profiles
 

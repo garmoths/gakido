@@ -1,8 +1,9 @@
 # API Reference (essentials)
 
 ## gakido.Client
-- `Client(impersonate="chrome_120", ja3=None, tls_configuration_options=None, proxies=None, timeout=10.0, verify=True, use_native=True, force_http1=True, auto_decompress=True, max_retries=0, retry_base_delay=1.0, retry_max_delay=60.0, retry_jitter=True)`
-- Methods: `get`, `post`, `request`, `close`, context manager.
+- `Client(impersonate="chrome_120", ja3=None, tls_configuration_options=None, proxies=None, timeout=10.0, verify=True, use_native=True, force_http1=False, auto_decompress=True, max_retries=0, retry_base_delay=1.0, retry_max_delay=60.0, retry_jitter=True, base_url=None, headers=None, params=None, cookies=None, auth=None, auth_bearer=None, cert=None, hooks=None, trust_env=False)`
+- Methods: `request`, `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `stream`, `close`, context manager.
+- Request options: `params`, `cookies`, `auth`, `auth_bearer`, `timeout`; see the [user guide](user-guide.md#request-options).
 - `files` supported on `post`/`request` for multipart.
 - **proxies** (`list[str] | None`): List of proxy URLs to rotate through. Supports HTTP, SOCKS5, and SOCKS5H schemes. Example: `["http://proxy:8080", "socks5://user:pass@proxy:1080"]`. Default: `None`.
 - **max_retries** (`int`): Maximum number of retry attempts (0 disables retry). Default: `0`.
@@ -11,13 +12,20 @@
 - **retry_jitter** (`bool`): Whether to add random jitter to avoid thundering herd. Default: `True`.
 
 ## gakido.aio.AsyncClient
-- `AsyncClient(impersonate="chrome_120", timeout=10.0, verify=True, proxy_pool=None, ja3=None, tls_configuration_options=None, force_http1=True, http3=False, http3_fallback=True, auto_decompress=True, max_retries=0, retry_base_delay=1.0, retry_max_delay=60.0, retry_jitter=True)`
-- Async context manager; methods `get`, `post`, `request`, `close`.
+- `AsyncClient(impersonate="chrome_120", timeout=10.0, verify=True, proxy_pool=None, ja3=None, tls_configuration_options=None, force_http1=False, http3=False, http3_fallback=True, auto_decompress=True, max_retries=0, retry_base_delay=1.0, retry_max_delay=60.0, retry_jitter=True, base_url=None, headers=None, params=None, cookies=None, auth=None, auth_bearer=None, cert=None, hooks=None, trust_env=False)`
+- Async context manager; same methods and request options as `Client`.
 - **proxy_pool** (`list[str] | None`): List of proxy URLs to rotate through. Supports HTTP, SOCKS5, and SOCKS5H schemes. Example: `["http://proxy:8080", "socks5://user:pass@proxy:1080"]`. Default: `None`.
 - **max_retries** (`int`): Maximum number of retry attempts (0 disables retry). Default: `0`.
 - **retry_base_delay** (`float`): Initial delay in seconds for exponential backoff. Default: `1.0`.
 - **retry_max_delay** (`float`): Maximum delay in seconds. Default: `60.0`.
 - **retry_jitter** (`bool`): Whether to add random jitter to avoid thundering herd. Default: `True`.
+
+## Module functions
+- `gakido.request(method, url, ...)`, `gakido.get(url, ...)`, `post`, `put`, `patch`, `delete`, `head`, `options`: one request with a client of its own.
+
+## Response
+- Attributes: `status_code`, `reason`, `http_version`, `headers`, `raw_headers`, `content`, `text`, `encoding` (settable), `url`, `elapsed` (seconds), `ok`, `cookies`.
+- Methods: `json()`, `iter_lines()`, `raise_for_status()` (raises `gakido.HTTPStatusError`, with the response as `.response`).
 
 ### Compression Parameters
 | Parameter | Type | Default | Description |
@@ -70,7 +78,7 @@ See [Client Hints & Browser Fingerprints](client-hints.md) for full documentatio
 
 ## TLS overrides
 - `ja3` dict: override ciphers/alpn/curves/sig_algs.
-- `tls_configuration_options`: accepts `ja3_str`, `akamai_str`, `extra_fp` (`ExtraFingerprints`).
+- `tls_configuration_options`: accepts `ja3_str`, `akamai_str` (both need the native TLS backend), `extra_fp` (`ExtraFingerprints`).
 
 ## WebSocket
 - `gakido.websocket.WebSocket.connect(host, port, resource, headers, tls, timeout)`
