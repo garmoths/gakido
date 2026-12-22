@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -16,8 +17,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	tls_client "github.com/bogdanfinn/tls-client"
 )
 
 // newServer starts a local HTTPS server with HTTP/2 and returns it with the
@@ -123,24 +122,59 @@ func TestSessionConcurrentRequests(t *testing.T) {
 	wg.Wait()
 }
 
-func TestSessionLimitsClients(t *testing.T) {
-	s := &session{clients: map[clientKey]tls_client.HttpClient{}}
-	first := RequestSpec{Profile: "chrome_133", Proxy: "http://127.0.0.1:1"}
-	for i := range maxClientsPerSession + 5 {
-		spec := RequestSpec{Profile: "chrome_133", Proxy: fmt.Sprintf("http://127.0.0.1:%d", i+1)}
-		if _, err := s.client(&spec); err != nil {
-			t.Fatal(err)
-		}
-		// Keep the first one in use, so it is never the oldest.
-		if _, err := s.client(&first); err != nil {
-			t.Fatal(err)
+func TestSessionLimitsIdleClients(t *testing.T) {
+	s := &session{}
+	proxied := func(port int) *RequestSpec {
+		return &RequestSpec{Profile: "chrome_133", Proxy: fmt.Sprintf("http://127.0.0.1:%d", port)}
+	}
+	for port := range maxIdleClients + 5 {
+		// Using the first one again every time keeps it from being the oldest.
+		for _, spec := range []*RequestSpec{proxied(port + 1), proxied(1)} {
+			_, release, err := s.take(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
 		}
 	}
-	if len(s.clients) != maxClientsPerSession || len(s.order) != maxClientsPerSession {
-		t.Fatalf("got %d clients and %d keys, want %d", len(s.clients), len(s.order), maxClientsPerSession)
+	if len(s.idle) != maxIdleClients {
+		t.Fatalf("got %d idle clients, want %d", len(s.idle), maxIdleClients)
 	}
-	if _, ok := s.clients[clientKey{profile: "chrome_133", proxy: first.Proxy}]; !ok {
+	if s.takeIdle(clientKey{profile: "chrome_133", proxy: "http://127.0.0.1:1"}) == nil {
 		t.Fatal("a recently used client was evicted")
+	}
+
+	_, release, err := s.take(proxied(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.closed = true
+	before := len(s.idle)
+	release()
+	if len(s.idle) != before {
+		t.Fatal("a closed session kept a client")
+	}
+}
+
+func TestDisableDecompression(t *testing.T) {
+	srv, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = gz.Write([]byte("hello"))
+		_ = gz.Close()
+	})
+	for _, http1 := range []bool{false, true} {
+		spec := RequestSpec{
+			URL: srv.URL, InsecureSkipVerify: true, ForceHTTP1: http1,
+			Headers: [][]string{{"Accept-Encoding", "gzip"}},
+		}
+		if got := mustBody(t, do(t, spec)); got != "hello" {
+			t.Errorf("http1=%v: body %q was not decoded", http1, got)
+		}
+		spec.DisableDecompression = true
+		if got := mustBody(t, do(t, spec)); !strings.HasPrefix(got, "\x1f\x8b") {
+			t.Errorf("http1=%v: body %q was decoded", http1, got)
+		}
 	}
 }
 

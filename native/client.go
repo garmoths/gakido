@@ -50,6 +50,8 @@ type RequestSpec struct {
 	CAFile   string `json:"ca_file"`
 	CertFile string `json:"cert_file"`
 	KeyFile  string `json:"key_file"`
+	// DisableDecompression returns the body as sent, with its Content-Encoding.
+	DisableDecompression bool `json:"disable_decompression"`
 }
 
 // timeout returns the request timeout, 30 seconds when none is set.

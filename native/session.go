@@ -5,29 +5,40 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 
 	tls_client "github.com/bogdanfinn/tls-client"
 	tls "github.com/bogdanfinn/utls"
 )
 
-// maxClientsPerSession bounds how many clients one session keeps, so rotating
+// maxIdleClients bounds how many unused clients one session keeps, so rotating
 // through many proxies does not grow it without limit.
-const maxClientsPerSession = 32
+const maxIdleClients = 32
 
 // clientKey is every setting tls-client fixes when a client is created.
-// Requests of a session that agree on all of them share one client, and with it
-// the pooled connections.
+// Requests of a session that agree on all of them can use the same client, and
+// with it the pooled connections.
 type clientKey struct {
 	profile, proxy, ja3, akamai      string
 	caFile, certFile, keyFile        string
 	insecure, http1, permute, follow bool
+	raw                              bool
 }
 
+type idleClient struct {
+	key    clientKey
+	client tls_client.HttpClient
+}
+
+// session keeps the clients of finished requests for later ones. A client
+// serves one request at a time, so concurrent requests use separate
+// connections: if they shared an HTTP/2 connection and the server closed it
+// after one response, the others would retry together, with growing delays.
 type session struct {
-	mu      sync.Mutex
-	clients map[clientKey]tls_client.HttpClient
-	order   []clientKey // least recently used first
+	mu     sync.Mutex
+	idle   []idleClient // least recently used first
+	closed bool
 }
 
 var (
@@ -35,8 +46,8 @@ var (
 	sessions   = map[string]*session{}
 )
 
-// clientForSpec returns the client for spec and a function to call when the
-// request is done. Without a session the client is closed at that point.
+// clientForSpec returns a client for spec and a function to call when the
+// request, including its body, is done.
 func clientForSpec(spec *RequestSpec) (tls_client.HttpClient, func(), error) {
 	if spec.SessionID == "" {
 		client, err := newClient(spec)
@@ -49,54 +60,62 @@ func clientForSpec(spec *RequestSpec) (tls_client.HttpClient, func(), error) {
 	sessionsMu.Lock()
 	s, ok := sessions[spec.SessionID]
 	if !ok {
-		s = &session{clients: map[clientKey]tls_client.HttpClient{}}
+		s = &session{}
 		sessions[spec.SessionID] = s
 	}
 	sessionsMu.Unlock()
-
-	client, err := s.client(spec)
-	return client, func() {}, err
+	return s.take(spec)
 }
 
-func (s *session) client(spec *RequestSpec) (tls_client.HttpClient, error) {
+// take returns an idle client for spec, or a new one, and the function that
+// gives it back.
+func (s *session) take(spec *RequestSpec) (tls_client.HttpClient, func(), error) {
 	key := clientKey{
 		profile: spec.Profile, proxy: spec.Proxy, ja3: spec.JA3, akamai: spec.Akamai,
 		caFile: spec.CAFile, certFile: spec.CertFile, keyFile: spec.KeyFile,
 		insecure: spec.InsecureSkipVerify, http1: spec.ForceHTTP1,
 		permute: spec.PermuteExtensions, follow: spec.FollowRedirects,
+		raw: spec.DisableDecompression,
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if client, ok := s.clients[key]; ok {
-		s.touch(key)
-		return client, nil
-	}
-	client, err := newClient(spec)
-	if err != nil {
-		return nil, err
-	}
-	if len(s.order) >= maxClientsPerSession {
-		oldest := s.order[0]
-		s.clients[oldest].CloseIdleConnections()
-		delete(s.clients, oldest)
-		s.order = s.order[1:]
-	}
-	s.clients[key] = client
-	s.order = append(s.order, key)
-	return client, nil
-}
-
-// touch marks key as most recently used.
-func (s *session) touch(key clientKey) {
-	for i, k := range s.order {
-		if k == key {
-			s.order = append(append(s.order[:i:i], s.order[i+1:]...), key)
-			return
+	client := s.takeIdle(key)
+	if client == nil {
+		var err error
+		if client, err = newClient(spec); err != nil {
+			return nil, nil, err
 		}
 	}
+	return client, func() { s.put(key, client) }, nil
 }
 
+func (s *session) takeIdle(key clientKey) tls_client.HttpClient {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.idle) - 1; i >= 0; i-- {
+		if s.idle[i].key == key {
+			client := s.idle[i].client
+			s.idle = slices.Delete(s.idle, i, i+1)
+			return client
+		}
+	}
+	return nil
+}
+
+func (s *session) put(key clientKey, client tls_client.HttpClient) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		client.CloseIdleConnections()
+		return
+	}
+	if len(s.idle) >= maxIdleClients {
+		s.idle[0].client.CloseIdleConnections()
+		s.idle = slices.Delete(s.idle, 0, 1)
+	}
+	s.idle = append(s.idle, idleClient{key, client})
+}
+
+// closeSession closes the idle connections of a session. Requests still running
+// close theirs when they finish.
 func closeSession(id string) {
 	sessionsMu.Lock()
 	s := sessions[id]
@@ -107,9 +126,11 @@ func closeSession(id string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, client := range s.clients {
-		client.CloseIdleConnections()
+	s.closed = true
+	for _, idle := range s.idle {
+		idle.client.CloseIdleConnections()
 	}
+	s.idle = nil
 }
 
 // newClient builds a tls-client client for spec. It has no timeout of its own:
@@ -150,7 +171,7 @@ func newClient(spec *RequestSpec) (tls_client.HttpClient, error) {
 
 // transportOptions loads the custom CA bundle and client certificate, if any.
 func transportOptions(spec *RequestSpec) (*tls_client.TransportOptions, error) {
-	options := &tls_client.TransportOptions{}
+	options := &tls_client.TransportOptions{DisableCompression: spec.DisableDecompression}
 	if spec.CAFile != "" {
 		pem, err := os.ReadFile(spec.CAFile)
 		if err != nil {
