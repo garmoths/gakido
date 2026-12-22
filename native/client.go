@@ -1,15 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
+	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
-	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 )
 
@@ -33,6 +35,32 @@ type RequestSpec struct {
 	// JA4, which sorts extensions, stays stable). Only set for Chromium
 	// profiles; Firefox/Safari send a fixed extension order.
 	PermuteExtensions bool `json:"permute_extensions"`
+	// TimeoutMs is the timeout in milliseconds. It takes precedence over
+	// TimeoutSeconds, which cannot express less than a second.
+	TimeoutMs int `json:"timeout_ms"`
+	// SessionID groups requests that may share connections. Empty means a
+	// fresh connection per request.
+	SessionID string `json:"session_id"`
+	// JA3 and Akamai override the TLS ClientHello and the HTTP/2 fingerprint of
+	// Profile (see fingerprint.go).
+	JA3    string `json:"ja3"`
+	Akamai string `json:"akamai"`
+	// CAFile replaces the system roots; CertFile and KeyFile hold a client
+	// certificate. All are paths to PEM files.
+	CAFile   string `json:"ca_file"`
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
+}
+
+// timeout returns the request timeout, 30 seconds when none is set.
+func (s *RequestSpec) timeout() time.Duration {
+	if s.TimeoutMs > 0 {
+		return time.Duration(s.TimeoutMs) * time.Millisecond
+	}
+	if s.TimeoutSeconds > 0 {
+		return time.Duration(s.TimeoutSeconds) * time.Second
+	}
+	return 30 * time.Second
 }
 
 // ResponseSpec is the JSON contract the native backend returns to Python.
@@ -87,52 +115,19 @@ func handleRequest(specJSON string) (result string) {
 		return errorResponse(fmt.Errorf("invalid request spec: %w", err))
 	}
 
-	timeout := spec.TimeoutSeconds
-	if timeout <= 0 {
-		timeout = 30
-	}
-
-	opts := []tls_client.HttpClientOption{
-		tls_client.WithTimeoutSeconds(timeout),
-		tls_client.WithClientProfile(resolveProfile(spec.Profile)),
-	}
-	if !spec.FollowRedirects {
-		opts = append(opts, tls_client.WithNotFollowRedirects())
-	}
-	if spec.InsecureSkipVerify {
-		opts = append(opts, tls_client.WithInsecureSkipVerify())
-	}
-	if spec.ForceHTTP1 {
-		opts = append(opts, tls_client.WithForceHttp1())
-	}
-	if spec.PermuteExtensions {
-		opts = append(opts, tls_client.WithRandomTLSExtensionOrder())
-	}
-	if spec.Proxy != "" {
-		opts = append(opts, tls_client.WithProxyUrl(spec.Proxy))
-	}
-
-	client, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), opts...)
+	client, release, err := clientForSpec(&spec)
 	if err != nil {
 		return errorResponse(fmt.Errorf("create client: %w", err))
 	}
-	defer client.CloseIdleConnections()
+	defer release()
 
-	var bodyReader io.Reader
-	if spec.BodyB64 != "" {
-		raw, err := base64.StdEncoding.DecodeString(spec.BodyB64)
-		if err != nil {
-			return errorResponse(fmt.Errorf("decode body: %w", err))
-		}
-		bodyReader = strings.NewReader(string(raw))
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), spec.timeout())
+	defer cancel()
 
-	req, err := fhttp.NewRequest(strings.ToUpper(spec.Method), spec.URL, bodyReader)
+	req, err := newRequest(ctx, &spec)
 	if err != nil {
-		return errorResponse(fmt.Errorf("build request: %w", err))
+		return errorResponse(err)
 	}
-
-	applyHeaders(req, spec)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -149,19 +144,43 @@ func handleRequest(specJSON string) (result string) {
 		Status:  resp.StatusCode,
 		Proto:   resp.Proto,
 		BodyB64: base64.StdEncoding.EncodeToString(respBody),
-		Headers: make([][]string, 0, len(resp.Header)),
 	}
-	for name, values := range resp.Header {
-		for _, v := range values {
-			out.Headers = append(out.Headers, []string{name, v})
-		}
-	}
+	out.Headers = headerPairs(resp.Header)
 
 	b, err := json.Marshal(out)
 	if err != nil {
 		return errorResponse(fmt.Errorf("encode response: %w", err))
 	}
 	return string(b)
+}
+
+// newRequest builds the HTTP request described by spec, bound to ctx.
+func newRequest(ctx context.Context, spec *RequestSpec) (*fhttp.Request, error) {
+	var bodyReader io.Reader
+	if spec.BodyB64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(spec.BodyB64)
+		if err != nil {
+			return nil, fmt.Errorf("decode body: %w", err)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := fhttp.NewRequestWithContext(ctx, strings.ToUpper(spec.Method), spec.URL, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	applyHeaders(req, *spec)
+	return req, nil
+}
+
+// headerPairs flattens a header map into [name, value] pairs.
+func headerPairs(header fhttp.Header) [][]string {
+	pairs := make([][]string, 0, len(header))
+	for name, values := range header {
+		for _, v := range values {
+			pairs = append(pairs, []string{name, v})
+		}
+	}
+	return pairs
 }
 
 // applyHeaders sets the request headers in the caller-supplied order and
