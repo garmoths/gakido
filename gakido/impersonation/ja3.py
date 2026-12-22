@@ -30,8 +30,8 @@ def apply_ja3_overrides(profile: dict, ja3: dict | None) -> dict:
 def apply_tls_configuration_options(profile: dict, tls_opts: dict | None) -> dict:
     """
     Accepts curl_cffi-style tls_configuration_options and stores them on the
-    profile for future native ClientHello work. Currently, ja3_str/akamai_str
-    are preserved; extra_fp (ExtraFingerprints) is attached. We also mirror
+    profile. The native TLS backend sends ja3_str and akamai_str; the pure-Python
+    path cannot. extra_fp (ExtraFingerprints) is attached. We also mirror
     provided ALPN lists into profile where possible.
     """
     if not tls_opts:

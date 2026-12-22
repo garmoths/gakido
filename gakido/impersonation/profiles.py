@@ -1154,6 +1154,64 @@ PROFILES["vivaldi_7"] = {
     },
 }
 
+_PLATFORMS = {
+    "macos": ('"macOS"', "Macintosh; Intel Mac OS X 10_15_7"),
+    "windows": ('"Windows"', "Windows NT 10.0; Win64; x64"),
+}
+
+
+def _chrome_profile(version: int, platform: str, brands: list[tuple[str, int]]) -> dict:
+    """
+    Derive a recent Chrome profile from chrome_144.
+
+    Since Chrome 144 a top-level navigation has kept the same headers apart from
+    the versions and the order and spelling of the Sec-CH-UA brands. Checked
+    against what curl_cffi and primp send for the same versions.
+    """
+    profile = copy.deepcopy(PROFILES["chrome_144"])
+    ch_platform, ua_platform = _PLATFORMS[platform]
+    ch_ua = ", ".join(f'"{brand}";v="{v}"' for brand, v in brands)
+    replace = {
+        "Sec-CH-UA": ch_ua,
+        "Sec-CH-UA-Platform": ch_platform,
+        "User-Agent": (
+            f"Mozilla/5.0 ({ua_platform}) AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{version}.0.0.0 Safari/537.36"
+        ),
+    }
+    headers = profile["headers"]
+    # Chrome only sends these when reloading, and does send Priority over HTTP/2.
+    headers["default"] = [
+        (name, replace.get(name, value))
+        for name, value in headers["default"]
+        if name not in ("Pragma", "Cache-Control")
+    ] + [("Priority", "u=0, i")]
+    headers["order"] = [*headers["order"], "Priority"]
+
+    hints = profile["client_hints"]
+    hints["Sec-CH-UA"] = ch_ua
+    hints["Sec-CH-UA-Platform"] = ch_platform
+    hints["Sec-CH-UA-Full-Version-List"] = ", ".join(
+        f'"{brand}";v="{v}.0.0.0"' for brand, v in brands
+    )
+    if platform == "windows":
+        hints["Sec-CH-UA-Platform-Version"] = '"15.0.0"'
+        hints["Sec-CH-UA-Arch"] = '"x86"'
+        profile["canvas_webgl"] = copy.deepcopy(
+            PROFILES["chrome_131_windows"]["canvas_webgl"]
+        )
+    return profile
+
+
+for _version, _brands in {
+    152: [("Chromium", 152), ("Not?A_Brand", 24), ("Google Chrome", 152)],
+    154: [("Chromium", 154), ("Google Chrome", 154), ("Not A(Brand", 99)],
+}.items():
+    PROFILES[f"chrome_{_version}"] = _chrome_profile(_version, "macos", _brands)
+    PROFILES[f"chrome_{_version}_windows"] = _chrome_profile(
+        _version, "windows", _brands
+    )
+
 # Aliases mapping many version labels to a smaller set of base profiles above.
 ALIAS_MAP = {
     # Chrome desktop (older versions -> chrome_120)
@@ -1180,6 +1238,12 @@ ALIAS_MAP = {
     "chrome136_linux": "chrome_136_linux",
     "chrome144": "chrome_144",
     "chrome144_macos": "chrome_144",
+    "chrome152": "chrome_152",
+    "chrome152_macos": "chrome_152",
+    "chrome152_windows": "chrome_152_windows",
+    "chrome154": "chrome_154",
+    "chrome154_macos": "chrome_154",
+    "chrome154_windows": "chrome_154_windows",
     # Chrome Android
     "chrome99_android": "chrome_120_android",
     "chrome131_android": "chrome_120_android",
@@ -1265,6 +1329,10 @@ for _name in (
     "chrome_131_windows",
     "chrome_136_linux",
     "chrome_144",
+    "chrome_152",
+    "chrome_152_windows",
+    "chrome_154",
+    "chrome_154_windows",
     "edge_101",
     "edge_131",
     "edge_144",
@@ -1299,6 +1367,10 @@ _TLS_CLIENT_PROFILE_MAP = {
     "chrome_131_windows": "chrome_131",
     "chrome_136_linux": "chrome_133",
     "chrome_144": "chrome_144",
+    "chrome_152": "chrome_152",
+    "chrome_152_windows": "chrome_152",
+    "chrome_154": "chrome_154",
+    "chrome_154_windows": "chrome_154",
     "edge_101": "chrome_103",
     "edge_131": "chrome_131",
     "edge_144": "chrome_144",
